@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Backtest report</title>
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+:root{--bg:#101a24;--panel:#17232f;--line:#2b3a49;--text:#dce6ee;--mute:#8da0b2;--win:#35c27a;--loss:#ef5b5b}
+*{box-sizing:border-box}
+body{margin:0;padding:14px;background:var(--bg);color:var(--text);font:14px system-ui,sans-serif}
+form{display:flex;flex-wrap:wrap;gap:12px;align-items:end}
+label{display:grid;gap:3px;color:var(--mute)}
+input,select,button{background:var(--panel);color:var(--text);border:1px solid var(--line);padding:6px 8px;font:inherit;color-scheme:dark}
+input{width:130px}input[type=number]{width:80px}
+button{cursor:pointer;border-color:var(--mute)}
+a{color:#5cc8ff}
+fieldset{display:flex;flex-wrap:wrap;gap:12px;width:100%;border:1px solid var(--line)}
+fieldset label{display:flex;gap:4px;color:var(--text)}fieldset input{width:auto}
+#note{margin:12px 0;color:var(--mute)}
+#kpi{display:flex;flex-wrap:wrap;gap:28px;margin:12px 0}
+#kpi b{display:block;font-size:24px}
+#price{height:420px}#equity{height:200px}
+h2{font-size:15px;margin:18px 0 8px}
+.scroll{max-height:420px;overflow:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}
+td,th{padding:6px 10px;text-align:right;border-bottom:1px solid var(--line)}
+th{position:sticky;top:0;background:var(--panel)}
+tbody tr{cursor:pointer}tbody tr:hover,tr.on{background:var(--panel)}
+.win{color:var(--win)}.loss{color:var(--loss)}
+</style>
+</head>
+<body>
+<form id="form">
+  <label>Symbol <input name="symbol" list="symbols" required><datalist id="symbols"></datalist></label>
+  <label>Timeframe <select name="tf"><option>M1</option><option>M5</option><option>M15</option><option>M30</option><option>H1</option><option>H4</option><option>D1</option></select></label>
+  <label>From <input type="date" name="from" required></label>
+  <label>To <input type="date" name="to" required></label>
+  <label>SL × ATR <input type="number" name="sl" min="0.1" step="0.1"></label>
+  <label>TP × ATR <input type="number" name="tp" min="0.1" step="0.1"></label>
+  <label>Risk per trade <input type="number" id="risk" min="1"></label>
+  <label>Server hours ahead of New York <input type="number" name="shift" step="0.5"></label>
+  <fieldset id="sessions"><legend>Sessions for new entries (New York time)</legend></fieldset>
+  <button disabled>Run backtest</button>
+  <a href="/">Live signals</a>
+</form>
+<div id="note">Pick a date range and run the backtest.</div>
+<div id="kpi"></div>
+<div id="price"></div>
+<h2>Running profit and loss</h2>
+<div id="equity"></div>
+<h2>Results by session</h2>
+<table id="bysession"></table>
+<h2>Trades <select id="filter" aria-label="Show trades"><option value="all">All</option><option value="win">Winners</option><option value="loss">Losers</option></select></h2>
+<div class="scroll"><table><thead><tr><th>#</th><th>Side</th><th>Session</th><th>Entry time</th><th>Entry</th><th>SL</th><th>TP</th><th>Exit time</th><th>Exit</th><th>Hit</th><th>R</th><th>Profit / loss</th></tr></thead><tbody id="rows"></tbody></table></div>
+<script>
+const $ = id => document.getElementById(id), form = $('form');
+const options = {autoSize: true, layout: {background: {color: '#101a24'}, textColor: '#8da0b2'},
+  grid: {vertLines: {color: '#1d2a37'}, horzLines: {color: '#1d2a37'}}, timeScale: {timeVisible: true}};
+const price = LightweightCharts.createChart($('price'), options);
+const candles = price.addCandlestickSeries({upColor: '#35c27a', downColor: '#ef5b5b', borderVisible: false, wickUpColor: '#35c27a', wickDownColor: '#ef5b5b'});
+const equity = LightweightCharts.createChart($('equity'), options).addAreaSeries({lineColor: '#5cc8ff', topColor: '#5cc8ff44', bottomColor: '#5cc8ff05'});
+let data = null, lines = [], index = new Map();
+
+const SESSIONS = {'Asia': '19:00-23:30', 'Sake Time': '23:30-01:00', 'No Session': '01:00-03:00', 'Asia/London': '03:00-04:00',
+  'London': '04:00-08:30', 'Pre-London/NY': '08:30-09:30', 'London/NY': '09:30-11:30', 'NY': '11:30-15:00',
+  'NY Power Hour': '15:00-16:00', 'NY End': '16:00-18:00', 'Sydney': '18:00-19:00'};
+$('sessions').insertAdjacentHTML('beforeend', Object.entries(SESSIONS).map(([name, hours]) =>
+  `<label><input type="checkbox" name="session" value="${name}">${name} ${hours}</label>`).join(''));
+
+const day = d => d.toISOString().slice(0, 10);
+form.elements.to.value = day(new Date());
+form.elements.from.value = day(new Date(Date.now() - 30 * 864e5));
+const when = t => new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ');
+const money = v => (v < 0 ? '-' : '+') + Math.abs(v).toFixed(2);
+const tone = v => v > 0 ? 'win' : 'loss';
+
+function render() {
+  if (!data) return;
+  const risk = +$('risk').value, t = data.trades;
+  let total = 0, peak = 0, dd = 0, gain = 0, loss = 0;
+  const curve = t.map(x => {
+    const p = x.r * risk;
+    total += p; peak = Math.max(peak, total); dd = Math.max(dd, peak - total);
+    p > 0 ? gain += p : loss -= p;
+    return {time: x.exit_time, value: total};
+  });
+  const wins = t.filter(x => x.r > 0).length;
+  const kpi = [['Net profit / loss', money(total), tone(total)], ['Trades', t.length],
+    ['Winners', wins, 'win'], ['Losers', t.length - wins, 'loss'],
+    ['Win rate', t.length ? (100 * wins / t.length).toFixed(1) + '%' : '-'],
+    ['Profit factor', loss ? (gain / loss).toFixed(2) : '-'], ['Max drawdown', dd.toFixed(2)]];
+  $('kpi').innerHTML = kpi.map(([name, v, c = '']) => `<div>${name}<b class="${c}">${v}</b></div>`).join('');
+  equity.setData(curve);
+  $('bysession').innerHTML = '<tr><th>Session</th><th>Trades</th><th>Win rate</th><th>Profit / loss</th></tr>' +
+    Object.keys(SESSIONS).map(name => {
+      const s = t.filter(x => x.session === name);
+      if (!s.length) return '';
+      const p = s.reduce((sum, x) => sum + x.r * risk, 0);
+      return `<tr><td>${name}</td><td>${s.length}</td><td>${(100 * s.filter(x => x.r > 0).length / s.length).toFixed(1)}%</td><td class="${tone(p)}">${money(p)}</td></tr>`;
+    }).join('');
+  const f = $('filter').value, d = data.digits;
+  $('rows').innerHTML = t.map((x, n) => (f !== 'all' && f !== tone(x.r)) ? '' :
+    `<tr data-n="${n}"><td>${n + 1}</td><td>${x.side}</td><td>${x.session}</td><td>${when(x.entry_time)}</td><td>${x.entry.toFixed(d)}</td><td>${x.sl.toFixed(d)}</td><td>${x.tp.toFixed(d)}</td><td>${when(x.exit_time)}</td><td>${x.exit.toFixed(d)}</td><td>${x.hit}</td><td class="${tone(x.r)}">${x.r.toFixed(2)}</td><td class="${tone(x.r)}">${money(x.r * risk)}</td></tr>`).join('');
+}
+
+$('rows').onclick = e => {
+  const row = e.target.closest('tr');
+  if (!row) return;
+  const x = data.trades[row.dataset.n];
+  document.querySelectorAll('tr.on').forEach(r => r.classList.remove('on'));
+  row.classList.add('on');
+  lines.forEach(l => candles.removePriceLine(l));
+  lines = [['Entry', x.entry, '#dce6ee'], ['SL', x.sl, '#ef5b5b'], ['TP', x.tp, '#35c27a']]
+    .map(([title, p, color]) => candles.createPriceLine({price: p, color, title, lineWidth: 1}));
+  price.timeScale().setVisibleLogicalRange({from: index.get(x.entry_time) - 30, to: index.get(x.exit_time) + 30});
+  $('price').scrollIntoView({block: 'nearest'});
+};
+
+form.onsubmit = async e => {
+  e.preventDefault();
+  const button = form.querySelector('button');
+  button.disabled = true;
+  $('note').textContent = 'Running backtest';
+  try {
+    const res = await fetch('/api/trades?' + new URLSearchParams(new FormData(form)));
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error);
+    data = d;
+    lines.forEach(l => candles.removePriceLine(l)); lines = [];
+    index = new Map(d.bars.map((b, i) => [b.time, i]));
+    candles.applyOptions({priceFormat: {type: 'price', precision: d.digits, minMove: 10 ** -d.digits}});
+    candles.setData(d.bars);
+    candles.setMarkers(d.trades.flatMap((x, n) => {
+      const buy = x.side === 'BUY';
+      return [{time: x.entry_time, position: buy ? 'belowBar' : 'aboveBar', shape: buy ? 'arrowUp' : 'arrowDown', color: '#dce6ee', text: `${n + 1} ${x.side}`},
+        {time: x.exit_time, position: buy ? 'aboveBar' : 'belowBar', shape: 'circle', color: x.r > 0 ? '#35c27a' : '#ef5b5b', text: `${n + 1} ${x.hit}`}];
+    }));
+    price.timeScale().fitContent();
+    render();
+    $('note').textContent = `Candles available from ${when(d.first)} (server time). Click a trade to see its entry, SL and TP.` +
+      (d.short ? ' History starts too late to cover your whole range: scroll the MT5 chart back to download more.' : '');
+  } catch (err) {
+    $('note').textContent = 'Backtest failed: ' + err.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+$('filter').onchange = $('risk').oninput = render;
+
+fetch('/api/settings').then(r => r.json()).then(s => {
+  for (const k of ['symbol', 'tf', 'sl', 'tp', 'shift']) form.elements[k].value = s[k];
+  $('risk').value = s.risk;
+  $('symbols').innerHTML = Object.keys(s.symbols).map(n => `<option value="${n}">`).join('');
+  form.elements.symbol.onchange = () => {
+    const own = s.symbols[form.elements.symbol.value.trim()];
+    if (own) { form.elements.sl.value = own.sl; form.elements.tp.value = own.tp;
+      form.querySelectorAll('[name=session]').forEach(c => c.checked = own.sessions.includes(c.value)); }
+  };
+  form.querySelectorAll('[name=session]').forEach(c => c.checked = s.sessions.includes(c.value));
+  form.querySelector('button').disabled = false;
+}).catch(() => $('note').textContent = 'Could not load default settings, restart app.py and reload');
+</script>
+</body>
+</html>

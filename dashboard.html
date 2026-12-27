@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ripster + SMC signals</title>
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+:root{--bg:#101a24;--panel:#17232f;--line:#2b3a49;--text:#dce6ee;--mute:#8da0b2;--buy:#35c27a;--sell:#ef5b5b}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--text);font:14px system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line)}
+input,select{background:var(--panel);color:var(--text);border:1px solid var(--line);padding:6px 8px;font:inherit}
+input{width:120px}input[type=number]{width:70px}
+button{background:var(--panel);color:var(--text);border:1px solid var(--mute);padding:6px 10px;font:inherit;cursor:pointer}
+#bt{max-height:40%;overflow:auto;border-top:1px solid var(--line);flex-shrink:0}
+#last{font-size:20px;font-weight:700}
+#status{margin-left:auto;color:var(--mute)}
+main{flex:1;display:flex;min-height:0}
+#chart{flex:1;min-width:0}
+aside{width:420px;overflow:auto;border-left:1px solid var(--line)}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+td,th{padding:6px 10px;text-align:left;border-bottom:1px solid var(--line)}
+.BUY{color:var(--buy);font-weight:700}.SELL{color:var(--sell);font-weight:700}
+@media(max-width:800px){main{flex-direction:column}aside{width:100%;height:35%;border-left:0}}
+</style>
+</head>
+<body>
+<header>
+  <input id="symbol" list="symbols" aria-label="Symbol"><datalist id="symbols"></datalist>
+  <select id="tf" aria-label="Timeframe"><option>M1</option><option>M5</option><option>M15</option><option>M30</option><option>H1</option><option>H4</option><option>D1</option></select>
+  <label>SL × ATR <input id="sl" type="number" min="0.1" step="0.1"></label>
+  <label>TP × ATR <input id="tp" type="number" min="0.1" step="0.1"></label>
+  <button id="run">Backtest all timeframes</button>
+  <a href="/report" style="color:#5cc8ff">Trade report</a>
+  <span id="last">No signal yet</span>
+  <span id="armed"></span>
+  <span id="status">Connecting</span>
+</header>
+<main>
+  <div id="chart"></div>
+  <aside><table><thead><tr><th>Server time</th><th>Signal</th><th>Close</th><th>SL</th><th>TP</th></tr></thead><tbody id="log"></tbody></table></aside>
+</main>
+<section id="bt" hidden></section>
+<script>
+const $ = id => document.getElementById(id);
+const chart = LightweightCharts.createChart($('chart'), {
+  autoSize: true,
+  layout: {background: {color: '#101a24'}, textColor: '#8da0b2'},
+  grid: {vertLines: {color: '#1d2a37'}, horzLines: {color: '#1d2a37'}},
+  timeScale: {timeVisible: true}
+});
+const candles = chart.addCandlestickSeries({upColor: '#35c27a', downColor: '#ef5b5b', borderVisible: false, wickUpColor: '#35c27a', wickDownColor: '#ef5b5b'});
+const line = color => chart.addLineSeries({color, lineWidth: 1, priceLineVisible: false, lastValueVisible: false});
+const emas = {e5: line('#a5e887'), e12: line('#4caf50'), e34: line('#5cc8ff'), e50: line('#2176c7')};
+let shown = '', busy = false, symbols = {};
+
+async function refresh() {
+  if (busy) return;
+  busy = true;
+  const symbol = $('symbol').value.trim(), tf = $('tf').value, key = symbol + tf;
+  try {
+    const res = await fetch(`/api/data?symbol=${encodeURIComponent(symbol)}&tf=${tf}&sl=${$('sl').value}&tp=${$('tp').value}`);
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error);
+    const format = {type: 'price', precision: d.digits, minMove: 10 ** -d.digits};
+    candles.applyOptions({priceFormat: format});
+    candles.setData(d.bars);
+    for (const k in emas) emas[k].setData(d.ema[k]);
+    candles.setMarkers(d.events.filter(e => e.allowed || (e.kind !== 'BUY' && e.kind !== 'SELL')).map(e => {
+      const up = e.side === 'bull', signal = e.kind === 'BUY' || e.kind === 'SELL';
+      return {time: e.time, position: up ? 'belowBar' : 'aboveBar',
+        color: signal ? (up ? '#35c27a' : '#ef5b5b') : '#8da0b2',
+        shape: signal ? (up ? 'arrowUp' : 'arrowDown') : 'circle',
+        size: signal ? 2 : 0.5, text: e.kind};
+    }));
+    const signals = d.events.filter(e => e.allowed && (e.kind === 'BUY' || e.kind === 'SELL')).reverse();
+    const when = t => new Date(t * 1000).toISOString().slice(5, 16).replace('T', ' ');
+    $('log').innerHTML = signals.slice(0, 100).map(e =>
+      `<tr><td>${when(e.time)}</td><td class="${e.kind}">${e.kind}</td><td>${e.price.toFixed(d.digits)}</td><td>${e.sl.toFixed(d.digits)}</td><td>${e.tp.toFixed(d.digits)}</td></tr>`).join('');
+    const s = signals[0];
+    $('last').textContent = s ? `Last: ${s.kind} at ${s.price.toFixed(d.digits)}` : 'No signal yet';
+    $('last').className = s ? s.kind : '';
+    $('armed').textContent = d.armed === 1 ? 'Armed for buy' : d.armed === -1 ? 'Armed for sell' : '';
+    $('status').textContent = `${d.mode} mode, ${tf === 'D1' ? 'all sessions' : d.sessions.join(', ') + ' only'}, updated ${new Date().toLocaleTimeString()}`;
+    if (key !== shown) { chart.timeScale().fitContent(); shown = key; }
+  } catch (err) {
+    $('status').textContent = err.message + ' (chart may be out of date)';
+  } finally {
+    busy = false;
+  }
+}
+$('symbol').onchange = () => {
+  const own = symbols[$('symbol').value.trim()];
+  if (own) { $('sl').value = own.sl; $('tp').value = own.tp; }
+  refresh();
+};
+$('tf').onchange = $('sl').onchange = $('tp').onchange = refresh;
+
+$('run').onclick = async () => {
+  const box = $('bt'), button = $('run');
+  box.hidden = false; button.disabled = true;
+  box.textContent = 'Running backtest, this can take a while';
+  try {
+    const q = new URLSearchParams({symbol: $('symbol').value.trim(), sl: $('sl').value, tp: $('tp').value});
+    const res = await fetch('/api/backtest?' + q);
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error);
+    const f = (v, n = 2) => v == null ? '-' : v.toFixed(n);
+    box.innerHTML = '<table><tr><th>TF</th><th>From</th><th>Trades</th><th>Win %</th><th>Profit factor</th><th>Net R</th><th>Avg R</th><th>Max drawdown R</th><th>Net R, last 30%</th></tr>' +
+      d.rows.map(r => r.error ? `<tr><td>${r.tf}</td><td colspan="8">${r.error}</td></tr>` :
+        `<tr><td>${r.tf}</td><td>${new Date(r.from * 1000).toISOString().slice(0, 10)}</td><td>${r.trades}</td><td>${f(r.win, 1)}</td><td>${f(r.pf)}</td><td>${f(r.net)}</td><td>${f(r.avg)}</td><td>${f(r.dd)}</td><td>${f(r.recent)}</td></tr>`).join('') + '</table>';
+  } catch (err) {
+    box.textContent = 'Backtest failed: ' + err.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+(async () => {
+  try {
+    const s = await (await fetch('/api/settings')).json();
+    for (const k of ['symbol', 'tf', 'sl', 'tp']) $(k).value = s[k];
+    symbols = s.symbols;
+    $('symbols').innerHTML = Object.keys(symbols).map(n => `<option value="${n}">`).join('');
+  } catch (err) {
+    $('status').textContent = 'Could not load default settings, restart app.py and reload';
+    return;
+  }
+  refresh();
+  setInterval(refresh, 5000);
+})();
+</script>
+</body>
+</html>
