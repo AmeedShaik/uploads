@@ -1,0 +1,10 @@
+cd "C:\TradingView\knn_ann_backtest_xauusdt\final\xau\New\8\My Claude Works\MT5\2"
+python mt5_bridge.py --symbol XAUUSD --tp-tf 1h --port 5077 --magic 261226 --max-spread 300 --max-trades 9999 --live
+
+
+cd "C:\TradingView\knn_ann_backtest_xauusdt\final\xau\New\8\My Claude Works\MT5\2"
+python mt5_bridge.py --symbol NAS100 --tp-tf 1h --port 5078 --magic 261224 --max-spread 300 --max-trades 9999 --live
+
+
+cd "C:\Users\shaik\Downloads\23122026\6"
+python mt5_bridge.py --symbol BTCUSD --tp-tf 1h --port 5079 --magic 261225 --max-spread 4000 --max-trades 9999 --live
